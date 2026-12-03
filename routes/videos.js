@@ -9,12 +9,62 @@ cloudinary.config({
   api_key: process.env.CLOUDINARY_API_KEY,
   api_secret: process.env.CLOUDINARY_API_SECRET
 });
+
 // Cloudinary counts video transformations per second of video, so keep this
 // minimal: quality only, no format switching (f_auto), to avoid extra copies.
 function optimizeCloudinaryUrl(url) {
   if (!url) return url;
   return url.replace('/upload/', '/upload/q_auto/');
 }
+
+// ---------- School lesson helpers ----------
+
+// The only two values allowed in school_videos.lesson_stage
+const VALID_LESSON_STAGES = ['prelearn', 'postlearn'];
+
+// Canonical subject names (same lists as the teacher portal dropdowns).
+// If a teacher types one of these in any capitalisation, we store the canonical spelling.
+const CANONICAL_SUBJECTS = [
+  'English', 'Tamil', 'Hindi', 'Maths', 'EVS', 'Science', 'Social Science',
+  'Rhymes and Stories', 'Art and Craft', 'Computer Science',
+  'Physics', 'Chemistry', 'Biology', 'Accountancy', 'Commerce', 'Economics',
+  'Other'
+];
+
+// Common alternative spellings that should map to a canonical subject
+const SUBJECT_ALIASES = {
+  'math': 'Maths',
+  'mathematics': 'Maths'
+};
+
+// Lookup table: lowercase text -> canonical subject
+const SUBJECT_LOOKUP = {};
+CANONICAL_SUBJECTS.forEach(s => { SUBJECT_LOOKUP[s.toLowerCase()] = s; });
+Object.keys(SUBJECT_ALIASES).forEach(k => { SUBJECT_LOOKUP[k] = SUBJECT_ALIASES[k]; });
+
+// Words that stay lowercase inside a typed subject (e.g. "Arts and Crafts")
+const SMALL_WORDS = new Set(['and', 'of', 'the', 'in', 'for', 'to']);
+
+// Trim, collapse extra spaces, and fix capitals. Returns '' if nothing usable is left.
+function tidySubject(raw) {
+  if (typeof raw !== 'string') return '';
+  const cleaned = raw.trim().replace(/\s+/g, ' ');
+  if (!cleaned) return '';
+
+  const lower = cleaned.toLowerCase();
+  if (SUBJECT_LOOKUP[lower]) return SUBJECT_LOOKUP[lower];
+
+  // Typed "Other" subject: Title Case, small words stay lowercase
+  return lower
+    .split(' ')
+    .map((word, i) =>
+      i > 0 && SMALL_WORDS.has(word)
+        ? word
+        : word.charAt(0).toUpperCase() + word.slice(1)
+    )
+    .join(' ');
+}
+
 // GET /api/videos — fetch videos with optional filters
 router.get('/', async (req, res) => {
   try {
@@ -34,15 +84,15 @@ router.get('/', async (req, res) => {
     }
 
     query += ' ORDER BY created_at DESC';
-const [videos] = await db.query(query, params);
+    const [videos] = await db.query(query, params);
 
-// Apply automatic quality/format optimization to every video URL before sending
-const optimizedVideos = videos.map(v => ({
-  ...v,
-  url: optimizeCloudinaryUrl(v.url)
-}));
+    // Apply automatic quality optimization to every video URL before sending
+    const optimizedVideos = videos.map(v => ({
+      ...v,
+      url: optimizeCloudinaryUrl(v.url)
+    }));
 
-res.json(optimizedVideos);
+    res.json(optimizedVideos);
 
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -71,7 +121,7 @@ router.get('/history/:parentId', async (req, res) => {
     const { parentId } = req.params;
 
     const [history] = await db.query(`
-       SELECT 
+      SELECT 
         wh.id,
         wh.watched_at,
         wh.duration_watched,
@@ -90,7 +140,7 @@ router.get('/history/:parentId', async (req, res) => {
     res.json(history);
   } catch (error) {
     console.log('HISTORY ERROR:', error.message);
-res.status(500).json({ error: error.message });
+    res.status(500).json({ error: error.message });
   }
 });
 
@@ -140,6 +190,7 @@ router.put('/screentime/:childId', async (req, res) => {
 });
 
 // GET /api/videos/school/:schoolId/:standardId — get school videos by standard ID
+// SELECT * already returns lesson_stage and category (subject), so no change needed here
 router.get('/school/:schoolId/:standardId', async (req, res) => {
   try {
     const { schoolId, standardId } = req.params;
@@ -155,11 +206,11 @@ router.get('/school/:schoolId/:standardId', async (req, res) => {
     }
 
     const optimizedVideos = videos.map(v => ({
-  ...v,
-  url: optimizeCloudinaryUrl(v.url)
-}));
+      ...v,
+      url: optimizeCloudinaryUrl(v.url)
+    }));
 
-res.json(optimizedVideos);
+    res.json(optimizedVideos);
   } catch (error) {
     console.log('SCHOOL VIDEOS ERROR:', error.message);
     res.status(500).json({ error: error.message });
@@ -207,19 +258,37 @@ router.post('/creator-upload', async (req, res) => {
   }
 });
 
-// POST /api/videos/teacher-upload — teacher uploads a video for their school
+// POST /api/videos/teacher-upload — teacher uploads a lesson video for their school
+// category = subject, lesson_stage = 'prelearn' (watch before class) or 'postlearn' (revise after class)
 router.post('/teacher-upload', async (req, res) => {
   try {
-    const { title, url, category, school_id, standard_id, duration, teacher_id, public_id } = req.body;
+    const { title, url, category, school_id, standard_id, duration, teacher_id, public_id, lesson_stage } = req.body;
 
     if (!title || !url || !category || !school_id || !standard_id || !teacher_id) {
       return res.status(400).json({ error: 'Missing required fields' });
     }
 
+    // Validate the lesson stage (required, exactly one of the two allowed values)
+    const stage = typeof lesson_stage === 'string' ? lesson_stage.trim().toLowerCase() : '';
+    if (!VALID_LESSON_STAGES.includes(stage)) {
+      return res.status(400).json({
+        error: "lesson_stage is required and must be 'prelearn' or 'postlearn'"
+      });
+    }
+
+    // Tidy the subject: trim, collapse spaces, fix capitals
+    const subject = tidySubject(category);
+    if (!subject) {
+      return res.status(400).json({ error: 'Subject is required' });
+    }
+    if (subject.length > 50) {
+      return res.status(400).json({ error: 'Subject is too long (maximum 50 characters)' });
+    }
+
     const [result] = await db.query(
-      `INSERT INTO school_videos (title, url, category, school_id, standard_id, duration, is_approved, teacher_id, public_id)
-       VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`,
-      [title, url, category, school_id, standard_id, duration, teacher_id, public_id]
+      `INSERT INTO school_videos (title, url, category, school_id, standard_id, duration, is_approved, teacher_id, public_id, lesson_stage)
+       VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
+      [title, url, subject, school_id, standard_id, duration, teacher_id, public_id, stage]
     );
 
     res.json({
@@ -290,6 +359,7 @@ router.delete('/my-uploads/:creatorId/:videoId', async (req, res) => {
 });
 
 // GET /api/videos/teacher-uploads/:teacherId — list a teacher's own uploaded videos
+// SELECT * already returns category (subject) and lesson_stage for the "My Uploads" list
 router.get('/teacher-uploads/:teacherId', async (req, res) => {
   try {
     const { teacherId } = req.params;
