@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const db = require('../database');
 const cloudinary = require('cloudinary').v2;
+const { requireTeacher } = require('../middleware/auth');
 
 // Configure Cloudinary with your account credentials (server-side only, never exposed to frontend)
 cloudinary.config({
@@ -258,13 +259,16 @@ router.post('/creator-upload', async (req, res) => {
   }
 });
 
-// POST /api/videos/teacher-upload — teacher uploads a lesson video for their school
+// POST /api/videos/teacher-upload — an active teacher uploads a lesson for a class of their own school.
+// The school and the teacher come from the verified login token, never from the request body.
 // category = subject, lesson_stage = 'prelearn' (watch before class) or 'postlearn' (revise after class)
-router.post('/teacher-upload', async (req, res) => {
+router.post('/teacher-upload', requireTeacher, async (req, res) => {
   try {
-    const { title, url, category, school_id, standard_id, duration, teacher_id, public_id, lesson_stage } = req.body;
+    const { title, url, category, standard_id, duration, public_id, lesson_stage } = req.body;
+    const schoolId = req.teacher.schoolId;
+    const teacherId = req.teacher.id;
 
-    if (!title || !url || !category || !school_id || !standard_id || !teacher_id) {
+    if (!title || !url || !category || !standard_id) {
       return res.status(400).json({ error: 'Missing required fields' });
     }
 
@@ -285,10 +289,20 @@ router.post('/teacher-upload', async (req, res) => {
       return res.status(400).json({ error: 'Subject is too long (maximum 50 characters)' });
     }
 
+    // The class must exist in THIS teacher's school (the admin creates classes)
+    const [classRows] = await db.query(
+      'SELECT standard_id FROM classes WHERE school_id = ? AND standard_id = ?',
+      [schoolId, String(standard_id).trim()]
+    );
+    if (classRows.length === 0) {
+      return res.status(400).json({ error: "Please choose one of your school's classes" });
+    }
+    const classCode = classRows[0].standard_id; // stored with its canonical capitals
+
     const [result] = await db.query(
       `INSERT INTO school_videos (title, url, category, school_id, standard_id, duration, is_approved, teacher_id, public_id, lesson_stage)
        VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
-      [title, url, subject, school_id, standard_id, duration, teacher_id, public_id, stage]
+      [title, url, subject, schoolId, classCode, duration, teacherId, public_id, stage]
     );
 
     res.json({
@@ -358,11 +372,14 @@ router.delete('/my-uploads/:creatorId/:videoId', async (req, res) => {
   }
 });
 
-// GET /api/videos/teacher-uploads/:teacherId — list a teacher's own uploaded videos
-// SELECT * already returns category (subject) and lesson_stage for the "My Uploads" list
-router.get('/teacher-uploads/:teacherId', async (req, res) => {
+// GET /api/videos/teacher-uploads/:teacherId — a teacher's own uploaded lessons.
+// Needs a login, and you can only list your own lessons.
+router.get('/teacher-uploads/:teacherId', requireTeacher, async (req, res) => {
   try {
-    const { teacherId } = req.params;
+    const teacherId = parseInt(req.params.teacherId, 10);
+    if (teacherId !== req.teacher.id) {
+      return res.status(403).json({ error: 'You can only see your own uploads' });
+    }
 
     const [videos] = await db.query(
       'SELECT * FROM school_videos WHERE teacher_id = ? ORDER BY created_at DESC',
@@ -375,10 +392,15 @@ router.get('/teacher-uploads/:teacherId', async (req, res) => {
   }
 });
 
-// DELETE /api/videos/teacher-uploads/:teacherId/:videoId — teacher deletes their own video
-router.delete('/teacher-uploads/:teacherId/:videoId', async (req, res) => {
+// DELETE /api/videos/teacher-uploads/:teacherId/:videoId — a teacher deletes their own lesson.
+// Needs a login, and you can only delete your own lessons.
+router.delete('/teacher-uploads/:teacherId/:videoId', requireTeacher, async (req, res) => {
   try {
-    const { teacherId, videoId } = req.params;
+    const teacherId = parseInt(req.params.teacherId, 10);
+    const videoId = parseInt(req.params.videoId, 10);
+    if (teacherId !== req.teacher.id) {
+      return res.status(403).json({ error: 'You can only delete your own uploads' });
+    }
 
     const [rows] = await db.query(
       'SELECT public_id FROM school_videos WHERE id = ? AND teacher_id = ?',
