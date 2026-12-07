@@ -1,13 +1,15 @@
-// teachers.js — handles teacher register and login
-// A teacher must belong to an already-registered school (see schools.js)
+// teachers.js — teacher register, login, and the classes a teacher can post to.
+// A teacher must belong to an already-registered school (see schools.js).
+// New teachers start as 'pending' until their school admin accepts them.
 
 const express = require('express');
 const router = express.Router();
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const db = require('../database');
+const { requireTeacher } = require('../middleware/auth');
 
-// POST /api/teachers/register — teacher creates account under an existing school
+// POST /api/teachers/register — teacher creates an account under an existing school
 router.post('/register', async (req, res) => {
   try {
     const { name, email, password, school_id } = req.body;
@@ -16,36 +18,41 @@ router.post('/register', async (req, res) => {
       return res.status(400).json({ error: 'All fields are required' });
     }
 
+    const cleanEmail = String(email).trim();
+
     // Confirm the school actually exists (must be registered first via /api/schools/register)
     const [school] = await db.query(
-      'SELECT id FROM schools WHERE LOWER(school_id) = LOWER(?)', [school_id]
+      'SELECT school_id FROM schools WHERE LOWER(school_id) = LOWER(?)', [school_id]
     );
     if (school.length === 0) {
       return res.status(400).json({ error: 'School not found. Please register your school first.' });
     }
+    // Use the school ID exactly as stored, so capitals always match
+    const schoolId = school[0].school_id;
 
     // Check if email already exists
     const [existing] = await db.query(
-      'SELECT id FROM teachers WHERE email = ?', [email]
+      'SELECT id FROM teachers WHERE email = ?', [cleanEmail]
     );
     if (existing.length > 0) {
       return res.status(400).json({ error: 'Email already registered' });
     }
 
-    // Hash the password
     const hashedPassword = await bcrypt.hash(password, 10);
 
-    // Insert the teacher, linked to the school_id text
+    // New teachers wait for the school admin to accept them
     const [result] = await db.query(
-      'INSERT INTO teachers (name, email, password, school_id) VALUES (?, ?, ?, ?)',
-      [name, email, hashedPassword, school_id]
+      `INSERT INTO teachers (name, email, password, school_id, role, status)
+       VALUES (?, ?, ?, ?, 'teacher', 'pending')`,
+      [name, cleanEmail, hashedPassword, schoolId]
     );
 
     res.json({
-      message: 'Teacher account created successfully',
+      message: 'Account created. Your school admin must approve it before you can log in.',
       teacherId: result.insertId,
       name: name,
-      schoolId: school_id
+      schoolId: schoolId,
+      status: 'pending'
     });
 
   } catch (error) {
@@ -59,7 +66,7 @@ router.post('/login', async (req, res) => {
     const { email, password } = req.body;
 
     const [rows] = await db.query(
-      'SELECT * FROM teachers WHERE email = ?', [email]
+      'SELECT * FROM teachers WHERE email = ?', [String(email || '').trim()]
     );
     if (rows.length === 0) {
       return res.status(400).json({ error: 'Email not found' });
@@ -67,14 +74,22 @@ router.post('/login', async (req, res) => {
 
     const teacher = rows[0];
 
-    const isMatch = await bcrypt.compare(password, teacher.password);
+    const isMatch = await bcrypt.compare(password || '', teacher.password);
     if (!isMatch) {
       return res.status(400).json({ error: 'Wrong password' });
     }
 
-    // JWT includes teacherId and schoolId — every upload request will carry this
+    if (teacher.status === 'pending') {
+      return res.status(403).json({ error: 'Your account is waiting for approval from your school admin.' });
+    }
+    if (teacher.status === 'disabled') {
+      return res.status(403).json({ error: 'This account has been disabled. Please contact your school admin.' });
+    }
+
+    // JWT includes teacherId, schoolId and role. The server also re-checks the
+    // database on protected routes, so the token alone never grants access.
     const token = jwt.sign(
-      { teacherId: teacher.id, schoolId: teacher.school_id, email: teacher.email },
+      { teacherId: teacher.id, schoolId: teacher.school_id, email: teacher.email, role: teacher.role },
       process.env.JWT_SECRET,
       { expiresIn: '7d' }
     );
@@ -82,9 +97,32 @@ router.post('/login', async (req, res) => {
     res.json({
       message: 'Login successful',
       token: token,
-      teacher: { id: teacher.id, name: teacher.name, email: teacher.email, schoolId: teacher.school_id }
+      teacher: {
+        id: teacher.id,
+        name: teacher.name,
+        email: teacher.email,
+        schoolId: teacher.school_id,
+        role: teacher.role
+      }
     });
 
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// GET /api/teachers/classes — the classes of the logged-in teacher's school
+// (used by the upload form dropdown; any active teacher or admin of the school can read it)
+router.get('/classes', requireTeacher, async (req, res) => {
+  try {
+    const [classes] = await db.query(
+      `SELECT id, standard_id, class_name, expected_students
+       FROM classes
+       WHERE school_id = ?
+       ORDER BY class_name`,
+      [req.teacher.schoolId]
+    );
+    res.json(classes);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
