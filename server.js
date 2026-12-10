@@ -23,11 +23,13 @@ const teacherRoutes = require('./routes/teachers');
 const creatorRoutes = require('./routes/creators');
 const schoolHistoryRoutes = require('./routes/schoolHistory');
 const adminRoutes = require('./routes/admin');
+const consentRoutes = require('./routes/consent');
 
 app.use('/api/auth', authRoutes);
 app.use('/api/videos', videoRoutes);
 app.use('/api/children', childrenRoutes);
 app.use('/api/schools', schoolRoutes);
+app.use('/api/consent', consentRoutes);
 app.use('/api/teachers', teacherRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/creators', creatorRoutes);

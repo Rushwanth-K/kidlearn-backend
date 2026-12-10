@@ -1,11 +1,13 @@
 // schoolHistory.js — records and reports study time in the School Videos section.
 // Study time is kept separate from the daily play limit, and is never locked.
 // Both routes need a parent login, and a parent only sees their own children.
+// Nothing is recorded or shown unless the parent has switched study tracking on.
 
 const express = require('express');
 const router = express.Router();
 const db = require('../database');
 const { requireParent } = require('../middleware/auth');
+const { getConsent } = require('../utils/consent');
 
 // India Standard Time is UTC+5:30. Days are counted in IST so "today"
 // matches the child's real day (UTC would roll over at 5:30 am).
@@ -38,12 +40,18 @@ router.post('/school-history', requireParent, async (req, res) => {
       return res.status(403).json({ error: 'This child does not belong to your account' });
     }
 
+    // Study tracking must be switched on by the parent (the default is off)
+    const consent = await getConsent(req.parent.id);
+    if (!consent.studyTracking) {
+      return res.json({ message: 'Study tracking is off', recorded: false });
+    }
+
     if (!Number.isFinite(seconds) || seconds < 0) seconds = 0;
     if (seconds > MAX_SECONDS_PER_WATCH) seconds = MAX_SECONDS_PER_WATCH;
 
     // Nothing worth saving (the child opened the lesson and left straight away)
     if (seconds === 0) {
-      return res.json({ message: 'Nothing to record' });
+      return res.json({ message: 'Nothing to record', recorded: false });
     }
 
     await db.query(
@@ -51,7 +59,7 @@ router.post('/school-history', requireParent, async (req, res) => {
       [childId, videoId, seconds]
     );
 
-    res.json({ message: 'Study time saved' });
+    res.json({ message: 'Study time saved', recorded: true });
   } catch (error) {
     // The foreign keys reject a lesson that does not exist
     if (error.code === 'ER_NO_REFERENCED_ROW_2') {
@@ -64,6 +72,7 @@ router.post('/school-history', requireParent, async (req, res) => {
 
 // GET /api/videos/school-history/:parentId — study summary for each child of the logged-in parent.
 // The id in the address is ignored: the login token decides whose summary is returned.
+// While study tracking is off, every child shows zeros and tracking_enabled is false.
 router.get('/school-history/:parentId', requireParent, async (req, res) => {
   try {
     const parentId = req.parent.id;
@@ -76,6 +85,19 @@ router.get('/school-history/:parentId', requireParent, async (req, res) => {
 
     if (children.length === 0) {
       return res.json([]);
+    }
+
+    const consent = await getConsent(parentId);
+    if (!consent.studyTracking) {
+      return res.json(children.map((child) => ({
+        child_id: child.id,
+        child_name: child.name,
+        tracking_enabled: false,
+        today_seconds: 0,
+        week_seconds: 0,
+        by_subject: [],
+        recent: []
+      })));
     }
 
     // Last 8 days of watches (enough to cover 7 IST days whatever the time of day).
@@ -138,6 +160,7 @@ router.get('/school-history/:parentId', requireParent, async (req, res) => {
       return {
         child_id: child.id,
         child_name: child.name,
+        tracking_enabled: true,
         today_seconds: todaySeconds,
         week_seconds: weekSeconds,
         by_subject: bySubject,
