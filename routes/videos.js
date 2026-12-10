@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const db = require('../database');
 const cloudinary = require('cloudinary').v2;
-const { requireTeacher } = require('../middleware/auth');
+const { requireTeacher, requireParent } = require('../middleware/auth');
 
 // Configure Cloudinary with your account credentials (server-side only, never exposed to frontend)
 cloudinary.config({
@@ -100,14 +100,29 @@ router.get('/', async (req, res) => {
   }
 });
 
-// POST /api/videos/history — log a video play
-router.post('/history', async (req, res) => {
+// POST /api/videos/history — log a video play (the child must belong to the logged-in parent)
+router.post('/history', requireParent, async (req, res) => {
   try {
-    const { child_id, video_id, duration_watched } = req.body;
+    const childId = parseInt(req.body.child_id, 10);
+    const videoId = parseInt(req.body.video_id, 10);
+    const durationWatched = Math.max(0, Math.round(Number(req.body.duration_watched) || 0));
+
+    if (!Number.isInteger(childId) || childId <= 0 ||
+        !Number.isInteger(videoId) || videoId <= 0) {
+      return res.status(400).json({ error: 'child_id and video_id are required' });
+    }
+
+    const [own] = await db.query(
+      'SELECT id FROM children WHERE id = ? AND parent_id = ?',
+      [childId, req.parent.id]
+    );
+    if (own.length === 0) {
+      return res.status(403).json({ error: 'This child does not belong to your account' });
+    }
 
     await db.query(
       'INSERT INTO watch_history (child_id, video_id, duration_watched) VALUES (?, ?, ?)',
-      [child_id, video_id, duration_watched || 0]
+      [childId, videoId, durationWatched]
     );
 
     res.json({ message: 'Watch history saved' });
@@ -116,11 +131,10 @@ router.post('/history', async (req, res) => {
   }
 });
 
-// GET /api/videos/history/:parentId — get watch history for parent
-router.get('/history/:parentId', async (req, res) => {
+// GET /api/videos/history/:parentId — watch history of the logged-in parent's children.
+// The id in the address is ignored: the login token decides whose history is returned.
+router.get('/history/:parentId', requireParent, async (req, res) => {
   try {
-    const { parentId } = req.params;
-
     const [history] = await db.query(`
       SELECT 
         wh.id,
@@ -136,56 +150,11 @@ router.get('/history/:parentId', async (req, res) => {
       JOIN children c ON wh.child_id = c.id
       WHERE c.parent_id = ?
       ORDER BY wh.watched_at DESC
-    `, [parentId]);
+    `, [req.parent.id]);
 
     res.json(history);
   } catch (error) {
     console.log('HISTORY ERROR:', error.message);
-    res.status(500).json({ error: error.message });
-  }
-});
-
-// GET /api/videos/screentime/:childId — get screen time for today
-router.get('/screentime/:childId', async (req, res) => {
-  try {
-    const { childId } = req.params;
-    const today = new Date().toISOString().split('T')[0];
-
-    const [rows] = await db.query(
-      'SELECT * FROM screen_time WHERE child_id = ? AND date = ?',
-      [childId, today]
-    );
-
-    if (rows.length === 0) {
-      await db.query(
-        'INSERT INTO screen_time (child_id, date, total_seconds, limit_seconds) VALUES (?, ?, 0, 2700)',
-        [childId, today]
-      );
-      res.json({ total_seconds: 0, limit_seconds: 2700 });
-    } else {
-      res.json(rows[0]);
-    }
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-// PUT /api/videos/screentime/:childId — update screen time limit
-router.put('/screentime/:childId', async (req, res) => {
-  try {
-    const { childId } = req.params;
-    const { limit_seconds } = req.body;
-    const today = new Date().toISOString().split('T')[0];
-
-    await db.query(
-      `INSERT INTO screen_time (child_id, date, total_seconds, limit_seconds) 
-       VALUES (?, ?, 0, ?)
-       ON DUPLICATE KEY UPDATE limit_seconds = ?`,
-      [childId, today, limit_seconds, limit_seconds]
-    );
-
-    res.json({ message: 'Screen time limit updated' });
-  } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
@@ -218,14 +187,30 @@ router.get('/school/:schoolId/:standardId', async (req, res) => {
   }
 });
 
-// POST /api/videos/school/link — link child to school standard
-router.post('/school/link', async (req, res) => {
+// POST /api/videos/school/link — link one of your children to a school class
+router.post('/school/link', requireParent, async (req, res) => {
   try {
-    const { child_id, standard_id } = req.body;
+    const childId = parseInt(req.body.child_id, 10);
+    const standardId = String(req.body.standard_id || '').trim();
+
+    if (!Number.isInteger(childId) || childId <= 0) {
+      return res.status(400).json({ error: 'child_id is required' });
+    }
+    if (!/^[A-Za-z0-9_]{1,50}$/.test(standardId)) {
+      return res.status(400).json({ error: 'Class ID can only contain letters, numbers and underscores' });
+    }
+
+    const [own] = await db.query(
+      'SELECT id FROM children WHERE id = ? AND parent_id = ?',
+      [childId, req.parent.id]
+    );
+    if (own.length === 0) {
+      return res.status(403).json({ error: 'This child does not belong to your account' });
+    }
 
     await db.query(
-      'UPDATE children SET standard_id = ? WHERE id = ?',
-      [standard_id, child_id]
+      'UPDATE children SET standard_id = ? WHERE id = ? AND parent_id = ?',
+      [standardId, childId, req.parent.id]
     );
 
     res.json({ message: 'School linked successfully' });

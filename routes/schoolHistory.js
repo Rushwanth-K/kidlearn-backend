@@ -1,9 +1,11 @@
 // schoolHistory.js — records and reports study time in the School Videos section.
-// Study time is kept separate from the daily play limit (screen_time), and is never locked.
+// Study time is kept separate from the daily play limit, and is never locked.
+// Both routes need a parent login, and a parent only sees their own children.
 
 const express = require('express');
 const router = express.Router();
 const db = require('../database');
+const { requireParent } = require('../middleware/auth');
 
 // India Standard Time is UTC+5:30. Days are counted in IST so "today"
 // matches the child's real day (UTC would roll over at 5:30 am).
@@ -16,7 +18,7 @@ function istDay(date) {
 }
 
 // POST /api/videos/school-history — log one watch of a school lesson
-router.post('/school-history', async (req, res) => {
+router.post('/school-history', requireParent, async (req, res) => {
   try {
     const childId = parseInt(req.body.child_id, 10);
     const videoId = parseInt(req.body.school_video_id, 10);
@@ -25,6 +27,15 @@ router.post('/school-history', async (req, res) => {
     if (!Number.isInteger(childId) || childId <= 0 ||
         !Number.isInteger(videoId) || videoId <= 0) {
       return res.status(400).json({ error: 'child_id and school_video_id are required' });
+    }
+
+    // The child must belong to the logged-in parent
+    const [own] = await db.query(
+      'SELECT id FROM children WHERE id = ? AND parent_id = ?',
+      [childId, req.parent.id]
+    );
+    if (own.length === 0) {
+      return res.status(403).json({ error: 'This child does not belong to your account' });
     }
 
     if (!Number.isFinite(seconds) || seconds < 0) seconds = 0;
@@ -42,22 +53,20 @@ router.post('/school-history', async (req, res) => {
 
     res.json({ message: 'Study time saved' });
   } catch (error) {
-    // The foreign keys reject a child or lesson that does not exist
+    // The foreign keys reject a lesson that does not exist
     if (error.code === 'ER_NO_REFERENCED_ROW_2') {
-      return res.status(404).json({ error: 'Child or lesson not found' });
+      return res.status(404).json({ error: 'Lesson not found' });
     }
     console.log('SCHOOL HISTORY SAVE ERROR:', error.message);
     res.status(500).json({ error: error.message });
   }
 });
 
-// GET /api/videos/school-history/:parentId — study summary for each of the parent's children
-router.get('/school-history/:parentId', async (req, res) => {
+// GET /api/videos/school-history/:parentId — study summary for each child of the logged-in parent.
+// The id in the address is ignored: the login token decides whose summary is returned.
+router.get('/school-history/:parentId', requireParent, async (req, res) => {
   try {
-    const parentId = parseInt(req.params.parentId, 10);
-    if (!Number.isInteger(parentId) || parentId <= 0) {
-      return res.status(400).json({ error: 'Invalid parent id' });
-    }
+    const parentId = req.parent.id;
 
     // All of this parent's children (so a child with no study yet still shows, with zeros)
     const [children] = await db.query(
@@ -70,7 +79,6 @@ router.get('/school-history/:parentId', async (req, res) => {
     }
 
     // Last 8 days of watches (enough to cover 7 IST days whatever the time of day).
-    // Small tables at pilot size, so the sums are done here in JS for simple IST day handling.
     const [rows] = await db.query(
       `SELECT h.child_id, h.school_video_id, h.duration_watched, h.watched_at,
               v.title, v.category, v.lesson_stage
