@@ -18,6 +18,12 @@ function optimizeCloudinaryUrl(url) {
   return url.replace('/upload/', '/upload/q_auto/');
 }
 
+// Video URLs must come from this project's own Cloudinary account, so nobody can
+// register an arbitrary web link as a "video" that children's phones would then play.
+function isOurCloudinaryUrl(url) {
+  return typeof url === 'string' && /^https?:\/\/res\.cloudinary\.com\/dh3whmccb\//.test(url);
+}
+
 // ---------- School lesson helpers ----------
 
 // The only two values allowed in school_videos.lesson_stage
@@ -159,16 +165,20 @@ router.get('/history/:parentId', requireParent, async (req, res) => {
   }
 });
 
-// GET /api/videos/school/:schoolId/:standardId — get school videos by standard ID
-// SELECT * already returns lesson_stage and category (subject), so no change needed here
+// GET /api/videos/school/:schoolId/:standardId — get school videos by standard ID.
+// Only schools the owner has APPROVED are served. A pending or rejected school gets the
+// same 404 as a wrong code, so the app never reveals the school's status.
 router.get('/school/:schoolId/:standardId', async (req, res) => {
   try {
     const { schoolId, standardId } = req.params;
 
     const [videos] = await db.query(`
-      SELECT * FROM school_videos 
-      WHERE school_id = ? AND standard_id = ? AND is_approved = 1
-      ORDER BY created_at DESC
+      SELECT sv.*
+      FROM school_videos sv
+      JOIN schools s ON s.school_id = sv.school_id
+      WHERE sv.school_id = ? AND sv.standard_id = ? AND sv.is_approved = 1
+        AND s.status = 'approved'
+      ORDER BY sv.created_at DESC
     `, [schoolId, standardId]);
 
     if (videos.length === 0) {
@@ -218,212 +228,6 @@ router.post('/school/link', requireParent, async (req, res) => {
     res.status(500).json({ error: error.message });
   }
 });
-
-// POST /api/videos/creator-upload — content creator uploads a video
-router.post('/creator-upload', async (req, res) => {
-  try {
-    const { title, url, category, age_min, age_max, duration, is_short, creator_id, public_id } = req.body;
-
-    if (!title || !url || !category || !creator_id) {
-      return res.status(400).json({ error: 'Missing required fields' });
-    }
-
-    const [result] = await db.query(
-      `INSERT INTO videos (title, url, category, age_min, age_max, duration, is_short, is_approved, creator_id, public_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
-      [title, url, category, age_min, age_max, duration, is_short, creator_id, public_id]
-    );
-
-    res.json({
-      message: 'Video uploaded successfully',
-      videoId: result.insertId
-    });
-  } catch (error) {
-    console.log('CREATOR UPLOAD ERROR:', error.message);
-    res.status(500).json({ error: error.message });
-  }
-});
-
-// POST /api/videos/teacher-upload — an active teacher uploads a lesson for a class of their own school.
-// The school and the teacher come from the verified login token, never from the request body.
-// category = subject, lesson_stage = 'prelearn' (watch before class) or 'postlearn' (revise after class)
-router.post('/teacher-upload', requireTeacher, async (req, res) => {
-  try {
-    const { title, url, category, standard_id, duration, public_id, lesson_stage } = req.body;
-    const schoolId = req.teacher.schoolId;
-    const teacherId = req.teacher.id;
-
-    if (!title || !url || !category || !standard_id) {
-      return res.status(400).json({ error: 'Missing required fields' });
-    }
-
-    // Validate the lesson stage (required, exactly one of the two allowed values)
-    const stage = typeof lesson_stage === 'string' ? lesson_stage.trim().toLowerCase() : '';
-    if (!VALID_LESSON_STAGES.includes(stage)) {
-      return res.status(400).json({
-        error: "lesson_stage is required and must be 'prelearn' or 'postlearn'"
-      });
-    }
-
-    // Tidy the subject: trim, collapse spaces, fix capitals
-    const subject = tidySubject(category);
-    if (!subject) {
-      return res.status(400).json({ error: 'Subject is required' });
-    }
-    if (subject.length > 50) {
-      return res.status(400).json({ error: 'Subject is too long (maximum 50 characters)' });
-    }
-
-    // The class must exist in THIS teacher's school (the admin creates classes)
-    const [classRows] = await db.query(
-      'SELECT standard_id FROM classes WHERE school_id = ? AND standard_id = ?',
-      [schoolId, String(standard_id).trim()]
-    );
-    if (classRows.length === 0) {
-      return res.status(400).json({ error: "Please choose one of your school's classes" });
-    }
-    const classCode = classRows[0].standard_id; // stored with its canonical capitals
-
-    const [result] = await db.query(
-      `INSERT INTO school_videos (title, url, category, school_id, standard_id, duration, is_approved, teacher_id, public_id, lesson_stage)
-       VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
-      [title, url, subject, schoolId, classCode, duration, teacherId, public_id, stage]
-    );
-
-    res.json({
-      message: 'Video uploaded successfully',
-      videoId: result.insertId
-    });
-  } catch (error) {
-    console.log('TEACHER UPLOAD ERROR:', error.message);
-    res.status(500).json({ error: error.message });
-  }
-});
-
-// GET /api/videos/my-uploads/:creatorId — list a creator's own uploaded videos
-router.get('/my-uploads/:creatorId', async (req, res) => {
-  try {
-    const { creatorId } = req.params;
-
-    const [videos] = await db.query(
-      'SELECT * FROM videos WHERE creator_id = ? ORDER BY created_at DESC',
-      [creatorId]
-    );
-
-    res.json(videos);
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-// DELETE /api/videos/my-uploads/:creatorId/:videoId — creator deletes their own video
-router.delete('/my-uploads/:creatorId/:videoId', async (req, res) => {
-  try {
-    const { creatorId, videoId } = req.params;
-
-    // First, look up the video to get its Cloudinary public_id before deleting the row
-    const [rows] = await db.query(
-      'SELECT public_id FROM videos WHERE id = ? AND creator_id = ?',
-      [videoId, creatorId]
-    );
-
-    if (rows.length === 0) {
-      return res.status(404).json({ error: 'Video not found or you do not have permission to delete it' });
-    }
-
-    const publicId = rows[0].public_id;
-
-    // Delete the database row
-    await db.query(
-      'DELETE FROM videos WHERE id = ? AND creator_id = ?',
-      [videoId, creatorId]
-    );
-
-    // Delete the actual file from Cloudinary too, so storage doesn't pile up unused
-    // resource_type: 'video' is required — Cloudinary defaults to 'image' otherwise
-    if (publicId) {
-      try {
-        await cloudinary.uploader.destroy(publicId, { resource_type: 'video' });
-      } catch (cloudinaryError) {
-        // The database row is already deleted — log this but don't fail the whole request,
-        // since the video is already gone from the app either way
-        console.log('CLOUDINARY DELETE ERROR:', cloudinaryError.message);
-      }
-    }
-
-    res.json({ message: 'Video deleted successfully' });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-// GET /api/videos/teacher-uploads/:teacherId — a teacher's own uploaded lessons.
-// Needs a login, and you can only list your own lessons.
-router.get('/teacher-uploads/:teacherId', requireTeacher, async (req, res) => {
-  try {
-    const teacherId = parseInt(req.params.teacherId, 10);
-    if (teacherId !== req.teacher.id) {
-      return res.status(403).json({ error: 'You can only see your own uploads' });
-    }
-
-    const [videos] = await db.query(
-      'SELECT * FROM school_videos WHERE teacher_id = ? ORDER BY created_at DESC',
-      [teacherId]
-    );
-
-    res.json(videos);
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-// DELETE /api/videos/teacher-uploads/:teacherId/:videoId — a teacher deletes their own lesson.
-// Needs a login, and you can only delete your own lessons.
-router.delete('/teacher-uploads/:teacherId/:videoId', requireTeacher, async (req, res) => {
-  try {
-    const teacherId = parseInt(req.params.teacherId, 10);
-    const videoId = parseInt(req.params.videoId, 10);
-    if (teacherId !== req.teacher.id) {
-      return res.status(403).json({ error: 'You can only delete your own uploads' });
-    }
-
-    const [rows] = await db.query(
-      'SELECT public_id FROM school_videos WHERE id = ? AND teacher_id = ?',
-      [videoId, teacherId]
-    );
-
-    if (rows.length === 0) {
-      return res.status(404).json({ error: 'Video not found or you do not have permission to delete it' });
-    }
-
-    const publicId = rows[0].public_id;
-
-    await db.query(
-      'DELETE FROM school_videos WHERE id = ? AND teacher_id = ?',
-      [videoId, teacherId]
-    );
-
-    if (publicId) {
-      try {
-        await cloudinary.uploader.destroy(publicId, { resource_type: 'video' });
-      } catch (cloudinaryError) {
-        console.log('CLOUDINARY DELETE ERROR:', cloudinaryError.message);
-      }
-    }
-
-    res.json({ message: 'Video deleted successfully' });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-module.exports = router;
-// Video URLs must come from this project's own Cloudinary account, so nobody can
-// register an arbitrary web link as a "video" that children's phones would then play.
-function isOurCloudinaryUrl(url) {
-  return typeof url === 'string' && /^https?:\/\/res\.cloudinary\.com\/dh3whmccb\//.test(url);
-}
-
 // POST /api/videos/creator-upload — an active creator uploads a video to the main library.
 // The creator comes from the verified login token, never from the request body.
 router.post('/creator-upload', requireCreator, async (req, res) => {
