@@ -37,7 +37,10 @@ async function requireTeacher(req, res, next) {
     }
 
     const [rows] = await db.query(
-      'SELECT id, name, email, school_id, role, status FROM teachers WHERE id = ?',
+      `SELECT t.id, t.name, t.email, t.school_id, t.role, t.status, s.status AS school_status
+       FROM teachers t
+       LEFT JOIN schools s ON s.school_id = t.school_id
+       WHERE t.id = ?`,
       [payload.teacherId]
     );
     if (rows.length === 0) {
@@ -47,6 +50,10 @@ async function requireTeacher(req, res, next) {
     const t = rows[0];
     if (t.status !== 'active') {
       return res.status(403).json({ error: 'Your account is not active' });
+    }
+    // A school the owner rejected is blocked at once, even with a valid token
+    if (t.school_status === 'rejected') {
+      return res.status(403).json({ error: 'Your school registration was not approved' });
     }
 
     req.teacher = {
@@ -128,4 +135,19 @@ async function requireCreator(req, res, next) {
   }
 }
 
-module.exports = { requireTeacher, requireAdmin, requireParent, requireCreator };
+// ── OWNER (the platform owner; the login lives in environment variables, not the database) ──
+function requireOwner(req, res, next) {
+  const payload = verifyToken(req, res);
+  if (!payload) return;
+
+  const ownerEmail = (process.env.OWNER_EMAIL || '').trim().toLowerCase();
+  // Parent, teacher and creator tokens never have owner: true, so they can never pass here
+  if (!ownerEmail || payload.owner !== true || String(payload.email || '').toLowerCase() !== ownerEmail) {
+    return res.status(401).json({ error: 'Please log in as the owner' });
+  }
+
+  req.owner = { email: ownerEmail };
+  next();
+}
+
+module.exports = { requireTeacher, requireAdmin, requireParent, requireCreator, requireOwner };

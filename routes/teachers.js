@@ -86,6 +86,14 @@ router.post('/login', async (req, res) => {
       return res.status(403).json({ error: 'This account has been disabled. Please contact your school admin.' });
     }
 
+    // A rejected school cannot log in (a pending school can, so its admin can set up classes)
+    const [schoolRows] = await db.query(
+      'SELECT status FROM schools WHERE school_id = ?', [teacher.school_id]
+    );
+    if (schoolRows.length > 0 && schoolRows[0].status === 'rejected') {
+      return res.status(403).json({ error: 'Your school registration was not approved. Please contact KidLearn support.' });
+    }
+
     // JWT includes teacherId, schoolId and role. The server also re-checks the
     // database on protected routes, so the token alone never grants access.
     const token = jwt.sign(
