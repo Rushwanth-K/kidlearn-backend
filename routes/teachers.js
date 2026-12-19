@@ -22,13 +22,17 @@ router.post('/register', async (req, res) => {
 
     // Confirm the school actually exists (must be registered first via /api/schools/register)
     const [school] = await db.query(
-      'SELECT school_id FROM schools WHERE LOWER(school_id) = LOWER(?)', [school_id]
+      'SELECT school_id, status FROM schools WHERE LOWER(school_id) = LOWER(?)', [school_id]
     );
     if (school.length === 0) {
       return res.status(400).json({ error: 'School not found. Please register your school first.' });
     }
     // Use the school ID exactly as stored, so capitals always match
     const schoolId = school[0].school_id;
+    // Teachers can only sign up under a school the owner has approved
+    if (school[0].status !== 'approved') {
+      return res.status(400).json({ error: 'This school is waiting for approval. Please register as a teacher after it is approved.' });
+    }
 
     // Check if email already exists
     const [existing] = await db.query(
@@ -86,11 +90,15 @@ router.post('/login', async (req, res) => {
       return res.status(403).json({ error: 'This account has been disabled. Please contact your school admin.' });
     }
 
-    // A rejected school cannot log in (a pending school can, so its admin can set up classes)
+    // Only an approved school can log in (admins and teachers alike)
     const [schoolRows] = await db.query(
       'SELECT status FROM schools WHERE school_id = ?', [teacher.school_id]
     );
-    if (schoolRows.length > 0 && schoolRows[0].status === 'rejected') {
+    const schoolStatus = schoolRows.length > 0 ? schoolRows[0].status : null;
+    if (schoolStatus === 'pending') {
+      return res.status(403).json({ error: 'Your school is waiting for approval. You can log in once KidLearn approves it.' });
+    }
+    if (schoolStatus !== 'approved') {
       return res.status(403).json({ error: 'Your school registration was not approved. Please contact KidLearn support.' });
     }
 

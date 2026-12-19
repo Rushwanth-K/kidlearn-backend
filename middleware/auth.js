@@ -51,8 +51,11 @@ async function requireTeacher(req, res, next) {
     if (t.status !== 'active') {
       return res.status(403).json({ error: 'Your account is not active' });
     }
-    // A school the owner rejected is blocked at once, even with a valid token
-    if (t.school_status === 'rejected') {
+    // Only an approved school can use the teacher and admin features, even with a valid token
+    if (t.school_status === 'pending') {
+      return res.status(403).json({ error: 'Your school is waiting for approval' });
+    }
+    if (t.school_status !== 'approved') {
       return res.status(403).json({ error: 'Your school registration was not approved' });
     }
 
