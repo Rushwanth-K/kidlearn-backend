@@ -24,6 +24,7 @@ const creatorRoutes = require('./routes/creators');
 const schoolHistoryRoutes = require('./routes/schoolHistory');
 const adminRoutes = require('./routes/admin');
 const consentRoutes = require('./routes/consent');
+const ownerRoutes = require('./routes/owner');
 
 app.use('/api/auth', authRoutes);
 app.use('/api/videos', videoRoutes);
@@ -33,6 +34,7 @@ app.use('/api/consent', consentRoutes);
 app.use('/api/teachers', teacherRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/creators', creatorRoutes);
+app.use('/api/owner', ownerRoutes);
 app.use('/api/videos', schoolHistoryRoutes);
 
 // Test route — to check if server is running
